@@ -4,10 +4,10 @@ const money=(n,c)=>Number.isFinite(n)?new Intl.NumberFormat('zh-HK',{style:'curr
 const num=n=>Number(n).toLocaleString('en-HK',{maximumFractionDigits:4});
 const room=new URL(location.href).searchParams.get('room');
 const shared=room==='c';
-let run=0;
+let run=0, sessionKey=null, lastIv='', refreshBusy=false, siteTime=null;
 function bytes(s){return Uint8Array.from(atob(s),c=>c.charCodeAt(0));}
 function reset(){
- run++;$('pass').value='';$('pass').type='password';$('reveal').textContent='顯示';$('reveal').setAttribute('aria-pressed','false');
+ sessionKey=null;lastIv='';siteTime=null;run++;$('pass').value='';$('pass').type='password';$('reveal').textContent='顯示';$('reveal').setAttribute('aria-pressed','false');
  $('panel').replaceChildren();$('room').hidden=true;$('gate').hidden=false;$('lock').hidden=true;$('feedback').textContent='';
  $('form').hidden=!['a','b'].includes(room);$('form').querySelector('[type=submit]').disabled=false;
  $('intro').textContent=shared?'開啟專屬報告…':$('form').hidden?'請用你收到嘅個人連結開啟報告。':'輸入密碼，查看你嘅部署同逐股分析。';
@@ -18,19 +18,20 @@ async function unlock(){
  try{
   const r=await fetch('./'+room+'.enc.json',{cache:'no-store',credentials:'omit'});if(!r.ok)throw Error();
   const e=await r.json();if(e.v!==2||e.mode!==(shared?'link':'password'))throw Error();phase='key';
-  let key;
+  let key, unlockedKey;siteTime=r.headers.get('Last-Modified');
   if(shared){
    const token=new URLSearchParams(location.hash.slice(1)).get('k');if(!token||!/^[A-Za-z0-9_-]{43}$/.test(token))throw Error();
    key=await crypto.subtle.importKey('raw',bytes(token.replace(/-/g,'+').replace(/_/g,'/')),'AES-GCM',false,['decrypt']);
   }else{
    if(e.iterations!==600000)throw Error();
    const raw=await crypto.subtle.importKey('raw',new TextEncoder().encode($('pass').value.trim()),'PBKDF2',false,['deriveKey']);
+   unlockedKey=raw;
    key=await crypto.subtle.deriveKey({name:'PBKDF2',hash:'SHA-256',iterations:e.iterations,salt:bytes(e.salt)},raw,{name:'AES-GCM',length:256},false,['decrypt']);
   }
   const data=await crypto.subtle.decrypt({name:'AES-GCM',iv:bytes(e.iv)},key,bytes(e.data));
   if(generation!==run)return;phase='format';
   const payload=JSON.parse(new TextDecoder().decode(data));if(payload.room!==room||!payload.account?.brief)throw Error();
-  draw(payload.account);$('gate').hidden=true;$('room').hidden=false;$('lock').hidden=shared;$('pass').value='';$('report-title').focus({preventScroll:true});window.scrollTo(0,0);
+  sessionKey=unlockedKey;lastIv=e.iv;draw(payload.account);$('gate').hidden=true;$('room').hidden=false;$('lock').hidden=shared;$('pass').value='';$('report-title').focus({preventScroll:true});window.scrollTo(0,0);
  }catch{if(generation===run){$('intro').textContent=shared?'專屬報告':'私人投資手記';
  $('feedback').textContent=phase==='load'?'未能載入報告，請重新整理。':phase==='format'?'報告格式未能讀取。':shared?'連結未完整或已失效，請重新開啟完整專屬連結。':'密碼未能解鎖呢份報告。';}}
  finally{if(generation===run)button.disabled=false;}
@@ -42,6 +43,51 @@ window.addEventListener('pagehide',reset);
 window.addEventListener('pageshow',e=>{if(e.persisted&&shared)unlock();});
 reset();if(shared)unlock();
 
+async function refreshReport(){
+ if(shared||!sessionKey||document.hidden||refreshBusy)return;
+ const generation=run,credential=sessionKey;
+ refreshBusy=true;
+ try{
+  const response=await fetch('./'+room+'.enc.json',{cache:'no-store',credentials:'omit'});
+  if(!response.ok)throw Error();
+  const e=await response.json();
+  if(generation!==run)return;
+  if(e.iv===lastIv){const hint=document.getElementById('revision-status');if(hint)hint.textContent='已檢查新版 · '+hkt(new Date().toISOString());return;}
+  if(e.mode!=='password'||e.v!==2||e.iterations!==600000)throw Error();
+  const key=await crypto.subtle.deriveKey({name:'PBKDF2',hash:'SHA-256',iterations:e.iterations,salt:bytes(e.salt)},credential,{name:'AES-GCM',length:256},false,['decrypt']);
+  const out=await crypto.subtle.decrypt({name:'AES-GCM',iv:bytes(e.iv)},key,bytes(e.data));
+  const payload=JSON.parse(new TextDecoder().decode(out));
+  if(generation!==run||payload.room!==room)return;
+  siteTime=response.headers.get('Last-Modified');draw(payload.account);lastIv=e.iv;
+ }catch{
+  const hint=document.getElementById('revision-status');if(hint)hint.textContent='暫未能檢查新版，稍後會再試。';
+ }finally{refreshBusy=false;}
+}
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)refreshReport();});
+setInterval(refreshReport,60000);
+function hkt(stamp){
+ if(!stamp||!Number.isFinite(Date.parse(stamp)))return '待核';
+ return new Intl.DateTimeFormat('zh-HK',{timeZone:'Asia/Hong_Kong',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).format(new Date(stamp));
+}
+function ranking(b){
+ const board=b.opportunityBoard, box=frame('美股機會榜','lead');
+ box.append(el('p',board.scanSession+' 日線 · 核實 '+board.verified+' / '+board.requested+' 個標的','meta'));
+ if(board.coverage)box.append(el('p',board.coverage,'meta'));
+ if(!board.picks.length)box.append(el('p',board.nearest));
+ board.picks.forEach((p,i)=>{
+  const cap=p.cap, fee=.001, slip=.0005;
+  const debit=cap*(1+fee);
+  const downside=debit-p.stop*(1-slip)*(1-fee);
+  const gain=p.target*(1-fee)-debit;
+  const ar=el('article');
+  ar.append(el('h3',(i?'後備 ':'首選 ')+p.ticker+' · '+p.exchange),el('p',p.catalyst));
+  note(ar,'入場條件',p.when+' 觸發 US$'+num(p.trigger)+'，上限 US$'+num(cap)+'。');
+  note(ar,'退出條件',p.exit+' 失效 US$'+num(p.stop)+'，目標 US$'+num(p.target)+'。有效至香港時間 '+hkt(p.expires)+'。');
+  note(ar,'每股費後賠率',gain.toFixed(2)+' 美元潛在淨利 / '+downside.toFixed(2)+' 美元計劃風險 = '+(gain/downside).toFixed(2)+' 倍。入場上限包括滑價，每邊費用 0.10%，止蝕滑價 0.05%。跳空可擴大損失。');
+  ar.append(el('p',p.basis),el('p',p.fit),outlink(p.source,'催化來源'),document.createTextNode(' · '),outlink(p.quoteSource,'行情來源'));box.append(ar);
+ });
+ return box;
+}
 function frame(title,cls=''){const s=el('section',null,'module '+cls);s.append(el('h2',title));return s;}
 function fact(host,label,value){const d=el('div',null,'fact');d.append(el('small',label),el('strong',value));host.append(d);}
 function note(host,label,body){const d=el('div',null,'point');d.append(el('small',label),el('p',body));host.append(d);}
@@ -307,6 +353,8 @@ function paperPortfolio(data) {
  for(const [label,value] of [
    ['起始模擬資金',money(data.startingCash,'USD')],
    ['已入帳模擬注資',money(data.deposits??0,'USD')],
+   ['已確認持有個股',data.equityCount==null?'待核':data.equityCount+' / 8 隻'],
+   ['全組合未實現盈虧',pnl(data.unrealized)],
    ['全組合淨值',Number.isFinite(data.nav?.nav)?money(data.nav.nav,'USD'):'待核'],
    ['可用模擬現金',Number.isFinite(data.nav?.cash)?money(data.nav.cash,'USD'):'待核'],
    ['獨立單筆累積淨額',pnl(data.standalone.net)]
@@ -340,6 +388,12 @@ function paperPortfolio(data) {
  if(data.pendingExits.length)note(follow,'退出待核',data.pendingExits.join('、')+' 嘅退出價或入場前提仍待核。');
  if(!data.confirmation && !data.pendingEntries.length && !data.pendingExits.length)follow.append(el('p','目前無待確認項目。','meta'));
  review.append(follow);
+ if(data.eventTests?.length){
+  const study=el('div',null,'paper-lessons');study.append(el('h3','即日事件測試'));
+  const labels={waiting:'等待觸發',open:'已模擬入場',missing_bar:'分時行情待核',ambiguous_sequence:'觸價先後待核',expired_unfilled:'到期未成交',unfilled_gap:'超出入場範圍',closed:'已平倉'};
+  for(const p of data.eventTests.slice(0,8))note(study,p.date+' · '+p.ticker, (labels[p.status]||'待核')+' · '+p.qty+' 股 · 觸發 US$'+num(p.trigger)+' · 上限 US$'+num(p.cap)+(Number.isFinite(p.net)?' · 淨額 '+pnl(p.net):''));
+  review.append(study);
+ }
  box.append(el('p','紙上交易紀錄 · 日期按美東交易日 · 金額以美元計','meta'),layout,review);
  return box;
 }
@@ -389,6 +443,13 @@ function draw(a){
  const paper=a.paperDashboard?paperPortfolio(a.paperDashboard):null;
  if(paper)grid.append(paper);
  sheet.append(head);
+ if(b.opportunityBoard){
+  const times=el('div',null,'module'),status=el('p','頁面開住期間每分鐘檢查新版。','meta');
+  status.id='revision-status';status.setAttribute('role','status');
+  times.append(el('h2','今日更新'),el('p',b.changeNote),
+   el('p','持倉確認 '+(a.observed_at?hkt(a.observed_at):a.asOf)+'　行情截至 '+hkt(b.marketAsOf)+'　網頁發佈 '+hkt(siteTime)+'（香港時間）','meta'),status);
+  sheet.append(times,ranking(b));
+ }
  const mover=moverCard(a,symbol=>{
   if(buttons.get(symbol)?.hidden)list.querySelector('.filters button')?.click();
   pick(symbol,true);
