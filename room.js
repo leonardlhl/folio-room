@@ -149,6 +149,7 @@ function tradeLevels(brief, symbol, summary) {
  return box;
 }
 function refreshLevelTimes(){
+ updateFreshness();
  for(const stamp of document.querySelectorAll('.trade-time')){
   const deadline=new Date(stamp.dateTime),expired=Date.now()>=deadline.getTime();
   stamp.textContent=(expired?'已到期 · ':'至 ')+hkTime.format(deadline)+' 香港時間'+(stamp.dataset.localClose?' · 港股以當地收市為限':'');
@@ -398,6 +399,45 @@ function paperPortfolio(data) {
  return box;
 }
 
+// Public calendar only. No holdings, identifiers or attempt logs leave the decrypted payload.
+const exchangeHolidays=new Set('2026-01-01 2026-01-19 2026-02-16 2026-04-03 2026-05-25 2026-06-19 2026-07-03 2026-09-07 2026-11-26 2026-12-25 2027-01-01 2027-01-18 2027-02-15 2027-03-26 2027-05-31 2027-06-18 2027-07-05 2027-09-06 2027-11-25 2027-12-24'.split(' '));
+function freshness(brief,now=Date.now()){
+ const stamp=Date.parse(brief.expires),key=brief.session;
+ const hk=new Date(now+8*3600000),today=hk.toISOString().slice(0,10);
+ const minutes=hk.getUTCHours()*60+hk.getUTCMinutes();
+ const asof=Date.parse(today+'T00:00:00Z')-(minutes<1245?86400000:0);
+ const last=Date.parse(key+'T00:00:00Z');
+ if(!Number.isFinite(last)||!Number.isFinite(stamp)||key>today||key<'2026-01-01'||today>'2027-12-31')
+   return ['unknown','日期待核對','請查看交易日及部署期限'];
+ let missed=0;
+ for(let t=last+86400000;t<=asof;t+=86400000){
+  const d=new Date(t);
+  if(d.getUTCDay()%6&& !exchangeHolidays.has(d.toISOString().slice(0,10)))missed++;
+ }
+ const log=brief.runHealth;
+ const summary=log?.asOf===key && Number.isInteger(log.missed) ? ' · 截至該日近 10 個交易日漏跑 '+log.missed+' 日' : '';
+ if(missed)return ['stale','網頁落後 '+missed+' 個交易日','上次報告 '+key+' · 新部署未見更新'+summary];
+ if(now>=stamp)return ['expired','部署已到期','上次報告 '+key+' · 等待下一份報告'+summary];
+ return ['fresh',key===today?'今日最新':'最新交易日報告',key+' 美股 · 個別交易按各自期限'+summary];
+}
+function updateFreshness(){
+ const box=document.getElementById('report-freshness');
+ if(!box)return;
+ const b={session:box.dataset.day,expires:box.dataset.end,runHealth:JSON.parse(box.dataset.health)};
+ const [state,title,detail]=freshness(b);
+ if(box.dataset.state===state && box.firstChild?.textContent===title)return;
+ box.dataset.state=state;
+ box.replaceChildren(el('strong',title),el('span',detail));
+ const timing=document.getElementById('desk-timing');
+ if(timing&&state!=='fresh')timing.textContent=b.session+' 交易日　／　舊部署只供覆核';
+}
+function freshnessBar(b){
+ const box=el('aside',null,'report-freshness');
+ box.id='report-freshness';box.setAttribute('role','status');box.setAttribute('aria-live','polite');
+ box.dataset.day=b.session;box.dataset.end=b.expires;box.dataset.health=JSON.stringify(b.runHealth||null);
+ return box;
+}
+
 function draw(a){
  const b=a.brief,root=$('panel'),h=el('h1',a.name+' 嘅部署');h.id='report-title';h.tabIndex=-1;
  const expired=Date.now()>=Date.parse(b.expires);
@@ -442,7 +482,8 @@ function draw(a){
  grid.append(priceBoard,snap,mix,lead,news,ideas,list,detail,held,past);
  const paper=a.paperDashboard?paperPortfolio(a.paperDashboard):null;
  if(paper)grid.append(paper);
- sheet.append(head);
+ head.lastElementChild.id='desk-timing';
+ sheet.append(freshnessBar(b),head);
  if(b.opportunityBoard){
   const times=el('div',null,'module'),status=el('p','頁面開住期間每分鐘檢查新版。','meta');
   status.id='revision-status';status.setAttribute('role','status');
