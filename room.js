@@ -69,21 +69,143 @@ function hkt(stamp){
  if(!stamp||!Number.isFinite(Date.parse(stamp)))return '待核';
  return new Intl.DateTimeFormat('zh-HK',{timeZone:'Asia/Hong_Kong',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).format(new Date(stamp));
 }
+// Shared by the private validator and offline browser calculator. Inputs are USD.
+export function routeMath(plan, price, cash, settings) {
+ const {minFee,rate,slip}=settings, {trigger,cap,stop,target,limit,risk}=plan;
+ if(![price,cash,minFee,rate,slip,trigger,cap,stop,target,limit,risk].every(Number.isFinite) ||
+    !(minFee>=0 && rate>=0 && rate<1 && slip>=0 && slip<1 && stop>0 && stop<trigger && trigger<=cap && cap<target &&
+      Number.isInteger(limit) && limit>0 && risk>0 && cash>=0))return {qty:0,reason:'先核對價位、費用同現金。'};
+ if(price<trigger||price>cap)return {qty:0,reason:price>cap?'過咗上限，唔追。':'未到觸發價，等多陣。'};
+ const fee=gross=>Math.max(minFee,gross*rate), up=v=>Math.ceil(v*100-1e-8)/100;
+ const proceeds=(n,p)=>n*p-fee(n*p);
+ const stopFill=stop*(1-slip);
+ const next=(n,bill)=>up(Math.max(bill+minFee,bill/(1-rate))/n/(1-slip));
+ let low=0,high=Math.min(limit,Math.floor((cash+1e-9)/price));
+ while(low<high){
+  const n=Math.ceil((low+high)/2),paid=n*price+fee(n*price);
+  if(paid<=cash+1e-8&&paid-proceeds(n,stopFill)<=risk+1e-8)low=n;else high=n-1;
+ }
+ if(!low)return {qty:0,reason:'連一股都超過現金或者計劃風險，跳過。'};
+ const qty=low,debit=qty*price+fee(qty*price),loss=debit-proceeds(qty,stopFill);
+ const be=next(qty,debit),partial=plan.whole?0:Math.floor(qty/2),first=up(price+1.5*(price-stop));
+ const left=qty-partial,locked=partial?proceeds(partial,first):0;
+ const trail=partial?Math.max(up(price),next(left,debit-locked)):null;
+ const net=(partial?locked:0)+proceeds(left,target)-debit;
+ if((partial&&(first>=target||trail>=first||locked<=debit*partial/qty))||net<=0)
+  return {qty:0,reason:'扣費後冇位分段食糊，今次唔做。'};
+ return {qty,debit,loss,be,partial,first:partial?first:null,left,trail,net,multiple:net/loss,
+  fees:fee(qty*price)+(partial?fee(partial*first):0)+fee(left*target),
+  tail:partial?locked+proceeds(left,trail*(1-slip))-debit:null};
+}
+const usd=v=>'$'+v.toFixed(2);
+function statusFor(r,now=Date.now()){
+ if(r.cancel)return '已取消';
+ if(now>=Date.parse(r.expires))return '已過鐘';
+ if(now<Date.parse(r.from))return '等收線';
+ return '等你核對';
+}
+function tradeCard(r,p,desk){
+ const card=el('article',null,'lane'),summary=el('div',null,'lane-top');
+ const state=el('span',null,'lane-state'),title=el('strong',r.mode==='breakout'?'突破再追':'回調企穩');
+ summary.append(title,state);card.append(summary);
+ const info=el('p',r.mode==='breakout'?'完整 15 分鐘線':'完整 5 分鐘線','condition');
+ const detail=el('details',null,'lane-more'),calc=el('div',null,'calc'),result=el('div',null,'estimate');
+ const explain=el('p',r.confirm),out=el('div',null,'risk-grid'),exit=el('p'),line=el('p',null,'range-line');
+ const input=el('input'),label=el('label','試吓其他入場價（美元）'),restore=el('button','用返上限');
+ input.type='number';input.inputMode='decimal';input.min=r.trigger;input.max=r.cap;input.step='.01';input.value=r.cap.toFixed(2);
+ input.setAttribute('aria-label',p.ticker+' '+title.textContent+' 入場試算');restore.type='button';
+ label.append(input);
+ calc.append(label,restore);result.setAttribute('aria-live','polite');result.append(out);
+ const amount=el('strong',null,'lane-size');
+ const quote=el('p',null,'meta'),limit=el('p',null,'meta');
+ const rule=el('p',null,'calc-rule');
+ function render(){
+  const stateLabel=statusFor(r),past=!!r.cancel||stateLabel==='已過鐘';
+  overnight.hidden=!!r.cancel;
+  const showExit=past&&!r.cancel;
+  if(showExit)quote.classList.add('after');
+  card.classList.toggle('off',past);state.textContent=stateLabel;
+  card.dataset.state=stateLabel;
+  const model=routeMath(r,input.valueAsNumber,desk.cash,desk.fees);
+  line.textContent=usd(r.trigger)+' – '+usd(r.cap)+'　·　止蝕 '+usd(r.stop);
+  info.textContent=(r.mode==='breakout'?'15':'5')+' 分鐘收線　'+hkt(r.from)+' 至 '+hkt(r.expires)+' 香港時間';
+  quote.textContent=r.cancel||r.abort;
+  limit.textContent='目標 '+usd(r.target)+'　·　'+(r.carry?r.carry.days+' 個交易日內平倉':'即晚平倉');
+  out.replaceChildren();exit.textContent='';
+  const userEdit=input.valueAsNumber!==r.cap;
+  if(past){
+   amount.textContent='唔再入場';detail.hidden=true;explain.hidden=true;
+   if(showExit){
+    const m=routeMath(r,r.cap,desk.cash,desk.fees);
+    quote.textContent='入場時間已過，未買就取消。以下只供已入場嘅人核對。';
+    exit.textContent='按上限價試算，'+(m.partial?'到 '+usd(m.first)+' 先沽 '+m.partial+' 股，成交後餘下 '+m.left+' 股止蝕推到 '+usd(m.trail)+'。':'')+'目標 '+usd(r.target)+'。按實際成交價同股數核對。';
+   }
+   return;
+  }
+  detail.hidden=false;explain.hidden=false;
+  amount.textContent=model.qty?(userEdit?'試算 ':'按上限試 ')+model.qty+' 股\n止蝕約蝕 '+usd(model.loss)+'　目標淨賺 '+usd(model.net):'0 股';
+  rule.textContent='只用現金，唔加注。價位試算按 '+usd(r.risk)+' 風險倒推股數，跳空可以蝕更多。改價只影響呢張試算，唔會落單。';
+  if(!model.qty){exit.textContent=model.reason;return;}
+  const m=model;
+  for(const [k,v] of [['連費要用',usd(m.debit)],['目標淨賺',usd(m.net)],['未減倉保本位',usd(m.be)],['賺蝕比',m.multiple.toFixed(2)+' 倍'],['買賣估計總費',usd(m.fees)],['現金預計剩低',usd(desk.cash-m.debit)]]){
+   const d=el('div');d.append(el('small',k),el('strong',v));out.append(d);
+  }
+  exit.textContent=m.partial?'去到 '+usd(m.first)+'（1.5R）先沽 '+m.partial+' 股。成交先將餘下 '+m.left+' 股止蝕推到 '+usd(m.trail)+'，目標 '+usd(r.target)+'。兩段都沽到先賺到呢個數。':'細注分兩次沽唔划算。去到 '+usd(r.target)+' 一次過沽 '+m.qty+' 股。';
+ }
+ input.oninput=render;restore.onclick=()=>{input.value=r.cap.toFixed(2);render();};
+ detail.append(el('summary','改入場價，睇埋扣費後賺蝕'),calc,result,rule);
+ const overnight=el('p','唔過夜就最遲 '+hkt(r.flat)+' 走。'+(r.carry?'想留過夜？'+r.carry.when+' 最遲 '+hkt(r.carry.until)+' 清倉。跳空可以蝕多過預計。':'')+'（香港時間）','overnight');
+ exit.className='exit';card.append(line,amount,explain,info,quote,limit,exit,detail,overnight);
+ card.tick=()=>{if(statusFor(r)!==card.dataset.state)render();};render();return card;
+}
+function routesView(b){
+ const board=b.opportunityBoard,d=board.desk,box=frame(b.headline,'playbook');
+ box.append(el('p',b.summary,'verdict'));
+ const guide=el('p',null,'desk-rule');
+ guide.tick=()=>{
+  const live=board.picks.flatMap(p=>p.routes).filter(r=>!r.cancel&&Date.parse(r.expires)>Date.now());
+  guide.textContent=live.length?'一晚只揀一注。先對現金同掛單，舊單未清就唔好再落。股價唔係即時，落手前睇返券商。':'已過入場時間或條件失效。以下留低畀你覆盤，唔好追單。';
+  guide.classList.toggle('off',!live.length);
+ };guide.tick();box.append(guide);
+ const tickers=el('div',null,'focus-list');
+ for(const [i,p] of board.picks.entries()){
+  const x=el('section',null,'focus-item');x.id='opportunity-'+p.ticker;x.tabIndex=-1;
+  const head=el('div',null,'lane-top');
+  head.append(el('h3',(i?'後備　':'首選　')+p.ticker),el('span',p.sector,'sector'));x.append(head);
+  const change=100*(p.quote.price/p.quote.previous-1);
+  x.append(el('p',hkt(p.quote.at)+'　'+usd(p.quote.price)+'　'+(change>=0?'+':'')+change.toFixed(2)+'%　對比 '+p.quote.date.slice(5)+' 收市 '+usd(p.quote.previous),'quote-note'));
+  const stack=el('div',null,'lane-stack');
+  for(const r of p.routes)stack.append(tradeCard(r,p,d));
+  x.append(stack);
+  const why=el('details',null,'case');why.append(el('summary','點解揀佢？有咩會睇錯？'),el('p',p.catalyst),el('p',p.fit),el('p',p.basis),outlink(p.source,'公司資料'),document.createTextNode('　'),outlink(p.quoteSource,'行情'));
+  x.append(why);tickers.append(x);
+ }
+ if(!board.picks.length)box.append(el('p',board.nearest));
+ const funds=el('section',null,'recycle');funds.append(el('h3','要唔要沽貨套現？'),el('p',d.cashNote));
+ if(d.trim){
+  const t=d.trim,net=t.price*t.qty-Math.max(d.fees.minFee,t.price*t.qty*d.fees.rate);
+  const stamp=el('strong');stamp.className='trim-state';
+  stamp.tick=()=>{stamp.textContent=t.cancel?'已取消 · '+t.cancel:Date.now()>=Date.parse(t.expires)?'過咗鐘，唔追沽。':t.when+' 至 '+hkt(t.expires);};
+  stamp.tick();
+  funds.append(stamp,el('p',t.ticker+' 原有 '+t.held+' 股。按 '+usd(t.price)+' 沽 '+t.qty+' 股，扣費可收 '+usd(net)+'，剩 '+(t.held-t.qty)+' 股。'+t.tradeoff));
+ }
+ const rules=el('details',null,'case');
+ rules.append(el('summary','點計條數？睇埋報價時間'),el('p',d.method),el('p','用 '+usd(d.cash)+' 美元現金作參考。每單估 '+(100*d.fees.rate).toFixed(2)+'%，最低 '+usd(d.fees.minFee)+'，止蝕預 '+(100*d.fees.slip).toFixed(2)+'% 滑價。1R 係入場同止蝕嘅價差。保本位計埋費用同預計滑價，實際成交可能差好遠。'),el('p',board.coverage),el('p',b.changeNote));
+ box.append(tickers,funds,rules);return box;
+}
 function ranking(b){
+ if(b.opportunityBoard.desk)return routesView(b);
  const board=b.opportunityBoard, box=frame('美股機會榜','lead');
  box.append(el('p',board.scanSession+' 日線 · 核實 '+board.verified+' / '+board.requested+' 個標的','meta'));
  if(board.coverage)box.append(el('p',board.coverage,'meta'));
  if(!board.picks.length)box.append(el('p',board.nearest));
  board.picks.forEach((p,i)=>{
-  const cap=p.cap, fee=.001, slip=.0005;
-  const debit=cap*(1+fee);
-  const downside=debit-p.stop*(1-slip)*(1-fee);
-  const gain=p.target*(1-fee)-debit;
+  const cap=p.cap;
   const ar=el('article');
   ar.append(el('h3',(i?'後備 ':'首選 ')+p.ticker+' · '+p.exchange),el('p',p.catalyst));
   note(ar,'入場條件',p.when+' 觸發 US$'+num(p.trigger)+'，上限 US$'+num(cap)+'。');
   note(ar,'退出條件',p.exit+' 失效 US$'+num(p.stop)+'，目標 US$'+num(p.target)+'。有效至香港時間 '+hkt(p.expires)+'。');
-  note(ar,'每股費後賠率',gain.toFixed(2)+' 美元潛在淨利 / '+downside.toFixed(2)+' 美元計劃風險 = '+(gain/downside).toFixed(2)+' 倍。入場上限包括滑價，每邊費用 0.10%，止蝕滑價 0.05%。跳空可擴大損失。');
+  if(p.quantity && p.planned_loss!=null && p.net_target!=null)note(ar,'原稿試算',p.quantity+' 股 · 計劃蝕 '+usd(p.planned_loss)+' · 目標賺 '+usd(p.net_target)+'。費用假設跟返當日原稿。');
   ar.append(el('p',p.basis),el('p',p.fit),outlink(p.source,'催化來源'),document.createTextNode(' · '),outlink(p.quoteSource,'行情來源'));box.append(ar);
  });
  return box;
@@ -150,13 +272,14 @@ function tradeLevels(brief, symbol, summary) {
 }
 function refreshLevelTimes(){
  updateFreshness();
+ for(const card of document.querySelectorAll(".lane,.trim-state,.desk-rule"))card.tick?.();
  for(const stamp of document.querySelectorAll('.trade-time')){
   const deadline=new Date(stamp.dateTime),expired=Date.now()>=deadline.getTime();
   stamp.textContent=(expired?'已到期 · ':'至 ')+hkTime.format(deadline)+' 香港時間'+(stamp.dataset.localClose?' · 港股以當地收市為限':'');
   stamp.closest('.trade-row').classList.toggle('archived',expired);
  }
 }
-window.setInterval(refreshLevelTimes,30000);
+window.setInterval(refreshLevelTimes,5000);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)refreshLevelTimes();});
 
 function details(a,sym,host){
@@ -170,7 +293,7 @@ function details(a,sym,host){
  host.append(tradeLevels(a.brief,sym));if(host.isConnected)refreshLevelTimes();
  host.append(chart(series));note(host,'點睇',s.reason);note(host,'下一步睇咩',s.watch);note(host,'幾時要重估',s.risk);
  if(s.range)note(host,'最近已核實全日低位／高位',money(s.range[1],s.currency)+' ／ '+money(s.range[0],s.currency));
- if(p){const parts=[p.price==null&&p.qty>0&&Number.isFinite(p.value)?'截圖每股約 '+money(p.value/p.qty,p.currency):null,p.cost!=null?'平均成本 '+money(p.cost,p.currency):null,p.value!=null?'市值 '+money(p.value,p.currency):null].filter(Boolean);if(parts.length)note(host,'持倉快照 · '+a.asOf,parts.join('　'));}
+ if(p){const parts=[p.price==null&&p.qty>0&&Number.isFinite(p.value)?'截圖每股約 '+money(p.value/p.qty,p.currency):null,p.cost!=null?'平均成本 '+(p.cost!=null?p.currency+' '+num(p.cost):'待核'):null,p.value!=null?'市值 '+money(p.value,p.currency):null].filter(Boolean);if(parts.length)note(host,'持倉快照 · '+a.asOf,parts.join('　'));}
  if(s.sources.length){const nav=el('div',null,'sources');for(const source of s.sources){const l=el('a',source.label+' ↗');l.href=source.url;l.target='_blank';l.rel='noopener noreferrer';nav.append(l);}host.append(nav);}
 }
 
@@ -443,7 +566,7 @@ function draw(a){
  const expired=Date.now()>=Date.parse(b.expires);
  const head=el('header',null,'deskhead');head.append(el('small',b.published+' 更新 · 香港時間'),h,el('p',b.session+' 交易日　／　'+(expired?'部署已到期':b.kind)));
  const grid=el('div',null,'desk'+(a.large?' elder':'')),lead=frame(expired?'上次部署':b.kind,'lead'),snap=frame('戶口快照','snapshot');
- lead.append(el('h3',b.headline),el('p',b.summary));
+ if(b.opportunityBoard?.desk){lead.firstChild.textContent='今晚點揀';lead.append(el('p',b.changeNote));}else lead.append(el('h3',b.headline),el('p',b.summary));
  if(b.simple){const tbl=el('table',null,'simple');for(const line of b.simple){let tr=tbl.insertRow();line.forEach(x=>tr.append(el('td',x)));}lead.append(tbl);}
  const actions=el('div',null,'actions'),list=frame('逐股動向','instruments'),detail=frame('','security');detail.setAttribute('aria-label','個股分析');
  const syms=Object.keys(b.stocks),buttons=new Map();
@@ -452,9 +575,9 @@ function draw(a){
   details(a,s,detail);if(mobile){detail.focus({preventScroll:true});detail.scrollIntoView({block:'nearest'});}
  }
  for(const [sym,label,body] of b.priorities){
-  const button=el('button',null,'action');button.type='button';const copy=el('span');copy.append(el('strong',sym+'　'+label),el('small',body));button.append(copy,el('span','↗'));button.onclick=()=>{if(buttons.get(sym)?.hidden)list.querySelector('.filters button')?.click();pick(sym,true);};actions.append(button);
+  const button=el('button',null,'action');button.type='button';const copy=el('span');copy.append(el('strong',sym+'　'+label),el('small',body));button.append(copy,el('span','↗'));button.onclick=()=>{const lane=document.getElementById('opportunity-'+sym);if(lane){lane.focus({preventScroll:true});lane.scrollIntoView({block:'start'});return;}if(buttons.get(sym)?.hidden)list.querySelector('.filters button')?.click();pick(sym,true);};actions.append(button);
  }
- lead.append(actions,el('small','適用至 '+new Intl.DateTimeFormat('zh-HK',{timeZone:'Asia/Hong_Kong',month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).format(new Date(b.expires))+' 香港時間；港股以當地收市為限。','meta'));
+ lead.append(actions,el('small','適用至 '+new Intl.DateTimeFormat('zh-HK',{timeZone:'Asia/Hong_Kong',month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).format(new Date(b.expires))+' 香港時間。個別計劃有自己嘅截止時間。','meta'));
  snap.append(el('p',a.asOf+' 確認 · '+a.broker,'meta'));
  const metrics=el('div',null,'metrics');snap.append(metrics);
  fact(metrics,a.balanceNote?'資產淨值 · '+a.balanceNote:'資產淨值',a.navDisplay||money(a.nav,a.currency));
@@ -468,15 +591,15 @@ function draw(a){
  }
  if(a.large||b.watchlist?.length){const filters=el('div',null,'filters'),choices=a.large?[['全部',()=>true],['港股',s=>/^\d/.test(s)],['美股',s=>!/^\d/.test(s)]]:[['全部',()=>true],['持倉',s=>!b.watchlist.includes(s)],['自選',s=>b.watchlist.includes(s)]];
  for(const [name,test] of choices){const btn=el('button',name);btn.type='button';btn.setAttribute('aria-pressed',String(name==='全部'));btn.onclick=()=>{for(const c of filters.children)c.setAttribute('aria-pressed',String(c===btn));for(const [sym,row] of buttons)row.hidden=!test(sym);pick(syms.find(test));};filters.append(btn);}list.append(filters);}
- list.append(el('p','揀一隻睇走勢、條件同風險。','meta'),rows);
+ list.append(el('p','股價按上次正式收市。揀一隻睇走勢同風險。','meta'),rows);
  const past=el('details',null,'module history');past.append(el('summary','上次部署紀錄 · '+a.review.date));for(const i of a.review.items)note(past,i.title,i.body);
- const held=el('details',null,'module history');held.append(el('summary','持倉明細 · '+a.asOf));const wrap=el('div',null,'holder'),t=el('table');const hdr=t.createTHead().insertRow();for(const item of ['股票','股數','平均成本','截圖市值'])hdr.append(el('th',item));const body=t.createTBody();for(const p of a.positions){const tr=body.insertRow();for(const x of [p.symbol,num(p.qty),money(p.cost,p.currency),money(p.value,p.currency)])tr.append(el('td',x));}wrap.append(t);held.append(wrap);
+ const held=el('details',null,'module history');held.append(el('summary','持倉明細 · '+a.asOf));const wrap=el('div',null,'holder'),t=el('table');const hdr=t.createTHead().insertRow();for(const item of ['股票','股數','平均成本','截圖市值'])hdr.append(el('th',item));const body=t.createTBody();for(const p of a.positions){const tr=body.insertRow();for(const x of [p.symbol,num(p.qty),(p.cost!=null?p.currency+' '+num(p.cost):'待核'),money(p.value,p.currency)])tr.append(el('td',x));}wrap.append(t);held.append(wrap);
  const priceBoard=frame('買賣價位','priceboard');
  priceBoard.append(el('p',b.session+' 交易日 · 價位同條件按個人戶口列出','meta'));
  const priorityNotes=new Map(b.priorities.map(([sym,,summary])=>[sym,summary]));
  const shown=new Set([...priorityNotes.keys(),...syms.filter(sym=>b.stocks[sym].levels)]);
  const cards=el('div',null,'trade-cards');
- for(const sym of shown)cards.append(tradeLevels(b,sym,priorityNotes.get(sym)));
+ for(const sym of shown)if(b.stocks[sym])cards.append(tradeLevels(b,sym,priorityNotes.get(sym)));
  priceBoard.append(cards);
  const mix=exposure(a),news=bulletin(b),ideas=candidates(b),sheet=el('div',null,'sheet'),area=el('div',null,'workarea');
  grid.append(priceBoard,snap,mix,lead,news,ideas,list,detail,held,past);
@@ -489,7 +612,13 @@ function draw(a){
   status.id='revision-status';status.setAttribute('role','status');
   times.append(el('h2','今日更新'),el('p',b.changeNote),
    el('p','持倉確認 '+(a.observed_at?hkt(a.observed_at):a.asOf)+'　行情截至 '+hkt(b.marketAsOf)+'　網頁發佈 '+hkt(siteTime)+'（香港時間）','meta'),status);
-  sheet.append(times,ranking(b));
+  if(b.opportunityBoard.desk){
+   const desk=b.opportunityBoard.desk;
+   times.replaceChildren(el('h2','呢份報告有幾新？'),el('p','持倉 '+hkt(a.observed_at)+'　·　行情 '+hkt(b.marketAsOf)+'　·　香港時間'),
+     el('p','本機修訂 '+hkt(desk.issued)+'　·　出稿檢查通過　·　已讀取網上 '+b.session+' 版','meta'),
+     el('p','網站檔案時間 '+hkt(siteTime)+'。網頁每分鐘查新版，股價唔會跟住跳。','meta'),status);
+   sheet.append(ranking(b),times);
+  }else sheet.append(times,ranking(b));
  }
  const mover=moverCard(a,symbol=>{
   if(buttons.get(symbol)?.hidden)list.querySelector('.filters button')?.click();
@@ -501,5 +630,5 @@ function draw(a){
  if(paper)links.push(['模擬','M4 4h16v16H4z M7 15l4-4 2 2 4-5',paper]);
  const rail=navigation(links);
  if(paper)rail.classList.add('paper-enabled');
- area.append(rail,sheet);root.replaceChildren(area);pick(b.priorities[0][0]);refreshLevelTimes();
+ area.append(rail,sheet);root.replaceChildren(area);pick(b.priorities.find(([sym])=>b.stocks[sym])?.[0]||syms[0]);refreshLevelTimes();
 }
